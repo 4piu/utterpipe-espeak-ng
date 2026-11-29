@@ -29,6 +29,20 @@ fn main() {
         .build_target("espeak-ng");
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         native.cflag("/utf-8").cxxflag("/utf-8");
+        // MSVC 19.52 rejects the pinned compat headers' bare
+        // `#if __has_include_next(...)`. Force-include the fallback that
+        // eSpeak NG adopted upstream in 021e4653; drop this once the
+        // submodule includes that commit.
+        let shim = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo did not provide OUT_DIR"))
+            .join("msvc_has_include_next.h");
+        std::fs::write(
+            &shim,
+            "#ifndef __has_include_next\n#define __has_include_next(header) 0\n#endif\n",
+        )
+        .expect("failed to write the MSVC preprocessor shim");
+        // Forward slashes keep CMake from reading path separators as escapes.
+        let force_include = format!("/FI{}", shim.display().to_string().replace('\\', "/"));
+        native.cflag(&force_include).cxxflag(&force_include);
     }
     let destination = native.build();
 
