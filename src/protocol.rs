@@ -20,6 +20,8 @@ use crate::{
     wire::{Frame, FrameKind, Request, read_frame, write_frame},
 };
 
+mod v2;
+
 const MAX_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
 const UTTERANCE_SCHEMA_PROFILE: &str = "utterpipe.utterance-options/1";
 const MAX_TEXT_CODE_POINTS: usize = 4_096;
@@ -75,6 +77,17 @@ struct HelloParams {
     session: SessionMode,
     utterance_schema_profiles: Vec<String>,
     host: HostIdentity,
+    /// Major 2 only (SPEC-V2 §7): extensions the host offers.
+    #[serde(default)]
+    extensions: Vec<ExtensionOffer>,
+}
+
+#[derive(Deserialize)]
+struct ExtensionOffer {
+    name: String,
+    versions: Vec<u64>,
+    #[serde(default)]
+    required: bool,
 }
 
 #[derive(Deserialize)]
@@ -234,7 +247,12 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                         continue;
                     }
                     match handle_hello(&request.params) {
-                        Ok((chosen, result)) => {
+                        Ok((chosen, 2, result)) => {
+                            // The hello answer is UTP1; UTP2 from here on.
+                            write_result(&mut stdout, &request.id, result).await?;
+                            return v2::run(stdin, stdout, chosen).await;
+                        }
+                        Ok((chosen, _, result)) => {
                             session = Some(chosen);
                             write_result(&mut stdout, &request.id, result).await?;
                         }
@@ -382,98 +400,16 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                         .await?;
                     }
                     (SessionMode::Runtime, "synthesis.start") => {
-                        let params: SynthesisParams = match decode_params(&request.params) {
-                            Ok(params) => params,
+                        let job = match SynthesisJob::validate(&request.params, state) {
+                            Ok(job) => job,
                             Err(error) => {
                                 write_error(&mut stdout, &request.id, &error).await?;
                                 continue;
                             }
                         };
-                        if params.audio_delivery.mode != "complete"
-                            || params.audio_delivery.format != WAV_FORMAT
-                        {
-                            write_error(
-                                &mut stdout,
-                                &request.id,
-                                &WireError::new(
-                                    "unsupported_audio_delivery",
-                                    "requested audio delivery is unavailable in this runtime",
-                                ),
-                            )
-                            .await?;
-                            continue;
-                        }
-                        let Ok(utterance_options): Result<UtteranceOptions, _> =
-                            serde_json::from_value(Value::Object(params.utterance_options.clone()))
-                        else {
-                            write_error(
-                                &mut stdout,
-                                &request.id,
-                                &WireError::new(
-                                    "invalid_utterance_options",
-                                    "utterance options do not match the resolved schema",
-                                ),
-                            )
-                            .await?;
-                            continue;
-                        };
-                        if utterance_options.validate().is_err() {
-                            write_error(
-                                &mut stdout,
-                                &request.id,
-                                &WireError::new(
-                                    "invalid_utterance_options",
-                                    "utterance options do not match the resolved schema",
-                                ),
-                            )
-                            .await?;
-                            continue;
-                        }
-                        let length = params.text.chars().count();
-                        if length == 0
-                            || length > state.max_text_code_points
-                            || params.text.contains('\0')
-                        {
-                            write_error(
-                                &mut stdout,
-                                &request.id,
-                                &WireError::new(
-                                    "invalid_text",
-                                    "text is empty or exceeds the negotiated code-point limit",
-                                ),
-                            )
-                            .await?;
-                            continue;
-                        }
-                        let engine = state.engine.clone();
-                        let voice_id = utterance_options.resolved_voice().to_owned();
-                        if !engine.has_voice(&voice_id) {
-                            write_error(
-                                &mut stdout,
-                                &request.id,
-                                &WireError::new(
-                                    "invalid_utterance_options",
-                                    "the requested eSpeak NG voice is unavailable",
-                                ),
-                            )
-                            .await?;
-                            continue;
-                        }
-                        let options = utterance_options;
-                        let maximum = state.max_audio_bytes;
-                        let timeout = state.synthesis_timeout;
                         let cancellation = CancellationToken::new();
                         let task_cancellation = cancellation.clone();
-                        let task = tokio::task::spawn_blocking(move || {
-                            engine.synthesize(
-                                &voice_id,
-                                &params.text,
-                                &options,
-                                maximum,
-                                timeout,
-                                &task_cancellation,
-                            )
-                        });
+                        let task = tokio::task::spawn_blocking(move || job.run(&task_cancellation));
                         active = Some(ActiveSynthesis {
                             id: request.id,
                             cancellation,
@@ -568,7 +504,73 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
     }
 }
 
-fn handle_hello(params: &Map<String, Value>) -> Result<(SessionMode, Value), WireError> {
+/// A validated `synthesis.start`, ready to run in a worker process.
+struct SynthesisJob {
+    engine: Engine,
+    voice_id: String,
+    text: String,
+    options: UtteranceOptions,
+    max_audio_bytes: usize,
+    timeout: Duration,
+}
+
+impl SynthesisJob {
+    fn validate(params: &Map<String, Value>, state: &InitializedState) -> Result<Self, WireError> {
+        let params: SynthesisParams = decode_params(params)?;
+        if params.audio_delivery.mode != "complete" || params.audio_delivery.format != WAV_FORMAT {
+            return Err(WireError::new(
+                "unsupported_audio_delivery",
+                "requested audio delivery is unavailable in this runtime",
+            ));
+        }
+        let invalid_options = || {
+            WireError::new(
+                "invalid_utterance_options",
+                "utterance options do not match the resolved schema",
+            )
+        };
+        let options: UtteranceOptions =
+            serde_json::from_value(Value::Object(params.utterance_options))
+                .map_err(|_| invalid_options())?;
+        options.validate().map_err(|_| invalid_options())?;
+        let length = params.text.chars().count();
+        if length == 0 || length > state.max_text_code_points || params.text.contains('\0') {
+            return Err(WireError::new(
+                "invalid_text",
+                "text is empty or exceeds the negotiated code-point limit",
+            ));
+        }
+        let voice_id = options.resolved_voice().to_owned();
+        if !state.engine.has_voice(&voice_id) {
+            return Err(WireError::new(
+                "invalid_utterance_options",
+                "the requested eSpeak NG voice is unavailable",
+            ));
+        }
+        Ok(Self {
+            engine: state.engine.clone(),
+            voice_id,
+            text: params.text,
+            options,
+            max_audio_bytes: state.max_audio_bytes,
+            timeout: state.synthesis_timeout,
+        })
+    }
+
+    /// Blocks until the worker process finishes or is cancelled.
+    fn run(self, cancellation: &CancellationToken) -> Result<SynthesizedAudio, EngineError> {
+        self.engine.synthesize(
+            &self.voice_id,
+            &self.text,
+            &self.options,
+            self.max_audio_bytes,
+            self.timeout,
+            cancellation,
+        )
+    }
+}
+
+fn handle_hello(params: &Map<String, Value>) -> Result<(SessionMode, u64, Value), WireError> {
     let hello: HelloParams = decode_params(params)?;
     if hello
         .versions
@@ -580,12 +582,18 @@ fn handle_hello(params: &Map<String, Value>) -> Result<(SessionMode, Value), Wir
             "protocol versions contain an out-of-range integer",
         ));
     }
-    if hello.protocol != "utterpipe.tts" || !hello.versions.contains(&1) {
+    // The first offered major this provider implements (v1 §19).
+    let major = hello
+        .versions
+        .iter()
+        .copied()
+        .find(|version| matches!(version, 1 | 2));
+    let Some(major) = major.filter(|_| hello.protocol == "utterpipe.tts") else {
         return Err(WireError::new(
             "unsupported_protocol",
-            "the host did not offer utterpipe.tts protocol major 1",
+            "the host did not offer utterpipe.tts protocol major 1 or 2",
         ));
-    }
+    };
     if hello.expected_provider != PROVIDER_SLUG {
         return Err(WireError::new(
             "provider_mismatch",
@@ -608,44 +616,45 @@ fn handle_hello(params: &Map<String, Value>) -> Result<(SessionMode, Value), Wir
             "hello identity fields are invalid",
         ));
     }
-    Ok((
-        hello.session,
-        json!({
-            "protocol": "utterpipe.tts",
-            "version": 1,
-            "framing": "UTP1",
-            "provider": {
-                "slug": PROVIDER_SLUG,
-                "name": PROVIDER_NAME,
-                "vendor": PROVIDER_VENDOR,
-                "version": PROVIDER_VERSION
+    let mut result = json!({
+        "protocol": "utterpipe.tts",
+        "version": 1,
+        "framing": "UTP1",
+        "provider": {
+            "slug": PROVIDER_SLUG,
+            "name": PROVIDER_NAME,
+            "vendor": PROVIDER_VENDOR,
+            "version": PROVIDER_VERSION
+        },
+        "capabilities": ["synthesis", "synthesis.cancel", "catalog"],
+        "audio_deliveries": [{"mode":"complete", "format":WAV_FORMAT}],
+        "utterance_schema_profile": UTTERANCE_SCHEMA_PROFILE,
+        "provider_options_schema": provider_options_schema(),
+        "management_options_schema": management_options_schema(),
+        "catalogs": [
+            {
+                "id":"models",
+                "name":"Models",
+                "description":"The embedded eSpeak NG synthesis engine.",
+                "item_kind":"model",
+                "patchable_provider_options":[],
+                "patchable_utterance_options":[]
             },
-            "capabilities": ["synthesis", "synthesis.cancel", "catalog"],
-            "audio_deliveries": [{"mode":"complete", "format":WAV_FORMAT}],
-            "utterance_schema_profile": UTTERANCE_SCHEMA_PROFILE,
-            "provider_options_schema": provider_options_schema(),
-            "management_options_schema": management_options_schema(),
-            "catalogs": [
-                {
-                    "id":"models",
-                    "name":"Models",
-                    "description":"The embedded eSpeak NG synthesis engine.",
-                    "item_kind":"model",
-                    "patchable_provider_options":[],
-                    "patchable_utterance_options":[]
-                },
-                {
-                    "id":"voices",
-                    "name":"Voices",
-                    "description":"Voices embedded with eSpeak NG.",
-                    "item_kind":"voice",
-                    "patchable_provider_options":[],
-                    "patchable_utterance_options":["voice"]
-                }
-            ],
-            "import_kinds": []
-        }),
-    ))
+            {
+                "id":"voices",
+                "name":"Voices",
+                "description":"Voices embedded with eSpeak NG.",
+                "item_kind":"voice",
+                "patchable_provider_options":[],
+                "patchable_utterance_options":["voice"]
+            }
+        ],
+        "import_kinds": []
+    });
+    if major == 2 {
+        v2::hello_v2(&hello.extensions, &mut result)?;
+    }
+    Ok((hello.session, major, result))
 }
 
 async fn initialize_runtime(params: &Map<String, Value>) -> Result<InitializedState, WireError> {
@@ -1075,8 +1084,9 @@ mod tests {
             "utterance_schema_profiles": [UTTERANCE_SCHEMA_PROFILE],
             "host": {"name": "test", "version": "0.1.0"}
         });
-        let (session, result) = handle_hello(params.as_object().unwrap()).unwrap();
+        let (session, major, result) = handle_hello(params.as_object().unwrap()).unwrap();
         assert_eq!(session, SessionMode::Inspect);
+        assert_eq!(major, 1);
         assert_eq!(result["provider"]["slug"], PROVIDER_SLUG);
         assert_eq!(
             result["audio_deliveries"],

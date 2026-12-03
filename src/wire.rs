@@ -186,7 +186,7 @@ fn valid_request_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-fn decode_strict_json(payload: &[u8]) -> Result<Value, WireFailure> {
+pub(crate) fn decode_strict_json(payload: &[u8]) -> Result<Value, WireFailure> {
     let mut deserializer = serde_json::Deserializer::from_slice(payload);
     let value = StrictValue::deserialize(&mut deserializer).map_err(|_| WireFailure::Control)?;
     deserializer.end().map_err(|_| WireFailure::Control)?;

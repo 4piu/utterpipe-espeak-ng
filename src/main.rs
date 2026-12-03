@@ -79,7 +79,7 @@ async fn run() -> Result<(), String> {
             println!("slug: {PROVIDER_SLUG}");
             println!("vendor: {PROVIDER_VENDOR}");
             println!("version: {PROVIDER_VERSION}");
-            println!("protocol: utterpipe.tts v1");
+            println!("protocol: utterpipe.tts v1, v2 (draft)");
             println!("model: {MODEL_ID}");
             println!("engine: bundled eSpeak NG 1.53.0 (359f5f3)");
             println!("delivery: complete PCM16 WAV");
@@ -107,7 +107,10 @@ async fn run() -> Result<(), String> {
             debug_assert!(stdio);
             protocol::run_stdio()
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            // Exit now (v1 §16): Tokio's stdin reader is a blocking thread
+            // the runtime would otherwise wait on until the host closes stdin.
+            std::process::exit(0)
         }
         Command::EngineWorker {
             bundle_root,

@@ -4,7 +4,7 @@
 - Provider slug: `espeak-ng`
 - Executable: `utterpipe-espeak-ng`
 - Provider version: `0.1.0`
-- UtterPipe protocol major: `1`
+- UtterPipe protocol majors: `1`, and `2` (draft; §9)
 
 This document is normative for this provider. It supplements the host-neutral
 [UtterPipe v1 specification](https://github.com/4piu/utterpipe/blob/main/docs/SPEC.md).
@@ -112,8 +112,8 @@ required-file and version-marker validation, and atomic publication. Failed
 extraction cleans only its own temporary tree.
 
 Any number of provider processes may share the published read-only cache. Each
-process serves one host session and one active synthesis; it is not a daemon or
-cross-client multiplexer.
+process serves one host session: one active synthesis in major 1, up to four in
+major 2 (§9). It is not a daemon or cross-client multiplexer.
 
 ## 6. Synthesis and worker lifecycle
 
@@ -132,7 +132,7 @@ Cancellation, timeout, overflow, host EOF, and shutdown terminate and reap it.
 This process boundary supplies portable hard cancellation around eSpeak's
 synchronous native API.
 
-Only one synthesis may be outstanding. Another receives `busy`. Accepted
+In major 1, only one synthesis may be outstanding. Another receives `busy`. Accepted
 cancellation stops further output, returns the cancel response, and terminates
 the original request with `cancelled` under UtterPipe's stdout linearization
 rule. If terminal success was already written, later cancellation is false.
@@ -173,3 +173,35 @@ pinned engine revision, data-crate provenance, third-party notices, checksum,
 and target identity. Release source must be sufficient to rebuild the binary,
 including the initialized upstream submodule. Release archives should include
 an SBOM.
+
+## 9. Protocol major 2 (draft)
+
+The provider also implements the draft
+[UtterPipe v2](https://github.com/4piu/utterpipe/blob/main/docs/SPEC-V2.md). It
+selects the first major in the host's `versions` that it implements, so a host
+offering `[2, 1]` gets major 2 and one offering `[1]` gets the session described
+above. The hello exchange stays in UTP1; everything after a major-2 hello result
+uses UTP2.
+
+- **Extensions:** none are implemented. Offers are answered with an empty
+  `extensions` list; a `required` offer fails hello with
+  `unsupported_extension`.
+- **Slots:** hello advertises `max_slots` `{"synthesis":4,"management":1}`.
+  Runtime initialization grants the smaller of the host's request and 4
+  synthesis slots; management grants 1, since every management call answers
+  at once. Requesting another class is `invalid_message`.
+- **Concurrency:** libespeak-ng keeps its state in process globals, so each
+  synthesis keeps its own `engine-worker` process (§6). Up to four run at once;
+  a fifth `synthesis.start` gets `busy`. A request holds its slot until its
+  terminal response, including while its audio waits for credit.
+- **Audio:** once the worker's WAV is validated, the provider opens stream 1,
+  3, 5, … with `stream.open` (complete mode, 22,050 Hz mono, `byte_length`),
+  sends the file in data frames as credit allows, marks the last with `END`,
+  and answers `{"audio":{"stream":N}}`.
+- **Cancellation:** while the worker runs, it is terminated; while audio waits
+  for credit, the stream ends with `ABORT` before the cancel response. The
+  request then ends with `cancelled`. Shutdown does the same for every active
+  request before answering.
+
+After answering `session.shutdown`, the process exits without waiting for the
+host to close stdin.
