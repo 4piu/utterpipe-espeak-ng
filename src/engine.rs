@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::{
     collections::HashSet,
-    ffi::{CStr, CString, c_int, c_void},
+    ffi::{CStr, CString, c_char, c_int, c_void},
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -446,7 +446,7 @@ fn windows_crt_path(path: &str) -> Cow<'_, str> {
     Cow::Borrowed(path)
 }
 
-fn c_string(pointer: *const i8, maximum: usize) -> Option<String> {
+fn c_string(pointer: *const c_char, maximum: usize) -> Option<String> {
     if pointer.is_null() {
         return None;
     }
@@ -457,13 +457,13 @@ fn c_string(pointer: *const i8, maximum: usize) -> Option<String> {
         .then(|| value.to_owned())
 }
 
-fn primary_language(languages: *const i8) -> Option<String> {
+fn primary_language(languages: *const c_char) -> Option<String> {
     if languages.is_null() {
         return None;
     }
     // SAFETY: eSpeak documents this as a priority byte followed by a
     // NUL-terminated language string.
-    let language = unsafe { languages.cast::<u8>().add(1).cast::<i8>() };
+    let language = unsafe { languages.add(1) };
     c_string(language, 128)
 }
 
