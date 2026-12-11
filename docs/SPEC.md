@@ -3,7 +3,7 @@
 - Status: implemented
 - Provider slug: `espeak-ng`
 - Executable: `utterpipe-espeak-ng`
-- Provider version: `0.1.0`
+- Provider version: `0.2.0`
 - UtterPipe protocol majors: `1`, and `2` (draft; §9)
 
 This document is normative for this provider. It supplements the host-neutral

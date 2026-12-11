@@ -7,6 +7,7 @@ Published archives currently cover:
 - macOS on Apple silicon (`aarch64-apple-darwin`)
 - macOS on Intel (`x86_64-apple-darwin`)
 - Linux x86-64 with glibc (`x86_64-unknown-linux-gnu`)
+- Linux ARM64 with glibc (`aarch64-unknown-linux-gnu`)
 - Windows x86-64 (`x86_64-pc-windows-msvc`)
 
 Runtime use does not require a compiler, CMake, a shared eSpeak NG library, or
